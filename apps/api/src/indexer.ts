@@ -1,93 +1,318 @@
-import { Worker } from "bullmq";
-import { adminSupabase, elastic, redis } from "./clients.js";
-import { config } from "./config.js";
-import { embedText } from "./embedding.js";
-import type { IndexJob } from "./queues.js";
-import type { SearchDocument } from "./types.js";
+import { pathToFileURL } from 'node:url';
+import { Client, errors } from '@elastic/elasticsearch';
+import { UnrecoverableError, type Job } from 'bullmq';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { createEmbedder, EmbeddingError, type Embedder } from './embedding.js';
+import {
+  assertId, createWorkers, errorCode, log, requiredEnv, type IndexJob,
+} from './queues.js';
+import { getWorkerClient } from './worker-clients.js';
 
-async function ensureIndex() {
-  const exists = await elastic.indices.exists({ index: config.ELASTICSEARCH_INDEX });
-  if (exists) return;
+export interface Deps {
+  es: Client;
+  embedder: Embedder | null;
+  index: string;
+}
 
-  await elastic.indices.create({
-    index: config.ELASTICSEARCH_INDEX,
-    mappings: {
-      properties: {
-        id: { type: "keyword" },
-        tenant_id: { type: "keyword" },
-        title: { type: "text" },
-        content: { type: "text" },
-        category: { type: "keyword" },
-        metadata: { type: "object", dynamic: true },
-        updated_at: { type: "date" },
-        embedding: {
-          type: "dense_vector",
-          dims: config.EMBEDDING_DIMENSIONS,
-          index: true,
-          similarity: "cosine"
-        }
-      }
-    }
+export function createElasticsearch(): Client {
+  const apiKey = process.env.ELASTICSEARCH_API_KEY?.trim();
+  return new Client({
+    node: requiredEnv('ELASTICSEARCH_URL'),
+    ...(apiKey ? { auth: { apiKey } } : {}),
+    requestTimeout: 10_000,
+    maxRetries: 2,
   });
 }
 
-async function processIndexJob(job: IndexJob) {
-  if (job.operation === "delete") {
-    await elastic.delete({
-      index: config.ELASTICSEARCH_INDEX,
-      id: job.documentId,
-      routing: job.tenantId,
-      refresh: false
-    }).catch((error: { statusCode?: number }) => {
-      if (error.statusCode !== 404) throw error;
-    });
-    return;
-  }
+export const indexName = () => process.env.ELASTICSEARCH_INDEX?.trim() || 'documents-v1';
 
-  const { data, error } = await adminSupabase
-    .from("documents")
-    .select("id,tenant_id,title,content,category,metadata,updated_at")
-    .eq("id", job.documentId)
-    .eq("tenant_id", job.tenantId)
+/** Creates the index if absent, then refuses to run against an incompatible mapping. */
+export async function ensureIndex({ es, embedder, index }: Deps): Promise<void> {
+  if (!(await es.indices.exists({ index }))) {
+    try {
+      await es.indices.create({
+        index,
+        mappings: {
+          dynamic: 'strict',
+          _routing: { required: true },
+          properties: {
+            tenant_id: { type: 'keyword' },
+            document_id: { type: 'keyword' },
+            version: { type: 'long' },
+            deleted: { type: 'boolean' },
+            title: { type: 'text' },
+            content: { type: 'text' },
+            category_id: { type: 'keyword' },
+            updated_at: { type: 'date' },
+            embedding_model: { type: 'keyword' },
+            ...(embedder
+              ? { embedding: { type: 'dense_vector' as const, dims: embedder.dimensions, index: true, similarity: 'cosine' as const } }
+              : {}),
+          },
+        },
+      });
+    } catch (error) {
+      if (!errorCode(error).includes('resource_already_exists_exception')) throw error;
+    }
+  }
+  const mappings = Object.values(await es.indices.getMapping({ index }));
+  for (const { mappings: mapping } of mappings) {
+    if (!mapping._routing?.required) throw new Error('index_must_require_routing');
+    if (mapping.properties?.tenant_id?.type !== 'keyword') throw new Error('tenant_id_must_be_keyword');
+    const field = mapping.properties?.embedding as { type?: string; dims?: number } | undefined;
+    if (embedder && (field?.type !== 'dense_vector' || field.dims !== embedder.dimensions)) {
+      throw new Error('index_vector_mapping_mismatch: reindex into a new ELASTICSEARCH_INDEX');
+    }
+  }
+}
+
+/** external_gte makes retries no-ops or identical rewrites, and rejects older versions. */
+async function write(deps: Deps, tenantId: string, documentId: string, version: number, body: object) {
+  try {
+    await deps.es.index({
+      index: deps.index,
+      id: `${tenantId}:${documentId}`,
+      routing: tenantId,
+      version,
+      version_type: 'external_gte',
+      document: { tenant_id: tenantId, document_id: documentId, version, ...body },
+    });
+  } catch (error) {
+    // 409 means a newer version is already indexed.
+    if (error instanceof errors.ResponseError && error.meta.statusCode === 409) return;
+    throw error;
+  }
+}
+
+/**
+ * Deletes by writing a content-free tombstone. A real Elasticsearch delete forgets
+ * the version after index.gc_deletes (60s by default), letting a slow retry revive it.
+ */
+export function deleteDocument(deps: Deps, tenantId: string, documentId: string, version: number) {
+  return write(deps, tenantId, documentId, version, { deleted: true });
+}
+
+/** Applies the current database state, never a snapshot carried by the job. */
+export async function syncDocument(deps: Deps, admin: SupabaseClient, job: IndexJob): Promise<void> {
+  const { tenantId, documentId, version: eventVersion } = job;
+  const { data: row, error } = await admin
+    .from('documents')
+    .select('id,tenant_id,version,title,content,category_id,updated_at')
+    .eq('tenant_id', tenantId)
+    .eq('id', documentId)
     .maybeSingle();
   if (error) throw error;
-  if (!data) {
-    await processIndexJob({ ...job, operation: "delete" });
-    return;
-  }
+  if (!row) return deleteDocument(deps, tenantId, documentId, eventVersion);
 
-  const document = data as SearchDocument;
-  const body: SearchDocument = { ...document };
-  if (config.EMBEDDING_API_KEY) {
-    body.embedding = await embedText(`${document.title}\n${document.content}`);
-  }
+  const version = Number(row.version);
+  if (!Number.isSafeInteger(version)) throw new UnrecoverableError('invalid_document_version');
+  if (version < eventVersion) throw new Error('database_older_than_event');
 
-  await elastic.index({
-    index: config.ELASTICSEARCH_INDEX,
-    id: document.id,
-    routing: document.tenant_id,
-    document: body,
-    refresh: false
+  const text = `${row.title}\n\n${row.content}`;
+  const vector = deps.embedder && text.trim()
+    ? { embedding: await deps.embedder.embed(text), embedding_model: deps.embedder.model }
+    : {};
+  await write(deps, tenantId, documentId, version, {
+    deleted: false,
+    title: row.title,
+    content: row.content,
+    category_id: row.category_id,
+    updated_at: row.updated_at,
+    ...vector,
   });
 }
 
-export async function startIndexWorkers() {
-  await ensureIndex();
-  const realtime = new Worker<IndexJob>(
-    "index-realtime",
-    (job) => processIndexJob(job.data),
-    { connection: redis, concurrency: 8 }
-  );
-  const bulk = new Worker<IndexJob>(
-    "index-bulk",
-    (job) => processIndexJob(job.data),
-    { connection: redis, concurrency: 2 }
-  );
+function isPermanent(error: unknown): boolean {
+  if (error instanceof UnrecoverableError) return true;
+  if (error instanceof EmbeddingError) return !error.retryable;
+  return error instanceof errors.ResponseError && error.meta.statusCode === 400;
+}
 
-  for (const worker of [realtime, bulk]) {
-    worker.on("failed", (job, error) => {
-      console.error("Index job failed", { jobId: job?.id, error: error.message });
+export function createProcessor(deps: Deps, admin: SupabaseClient) {
+  return async (job: Pick<Job<IndexJob>, 'data' | 'attemptsMade' | 'opts'>): Promise<void> => {
+    const data = job.data;
+    try {
+      try {
+        assertId(data.tenantId, 'tenant_id');
+        assertId(data.documentId, 'document_id');
+        if (!Number.isSafeInteger(data.version) || data.version < 1) throw new Error('invalid_version');
+        if (data.operation !== 'upsert' && data.operation !== 'delete') throw new Error('invalid_operation');
+      } catch (error) {
+        throw new UnrecoverableError((error as Error).message);
+      }
+      await syncDocument(deps, admin, data);
+      const { error } = await admin.rpc('complete_outbox_events', { p_ids: [data.outboxId] });
+      if (error) throw error;
+    } catch (error) {
+      const code = error instanceof UnrecoverableError || error instanceof EmbeddingError
+        ? error.message : errorCode(error);
+      const permanent = isPermanent(error);
+      const maxAttempts = job.opts.attempts ?? 1;
+      if (permanent || job.attemptsMade + 1 >= maxAttempts) {
+        const { error: failError } = await admin.rpc('fail_outbox_event', {
+          p_id: data.outboxId,
+          p_error: code,
+        });
+        if (failError) log('outbox_failure_record_failed', { outboxId: data.outboxId, error: errorCode(failError) });
+        if (permanent) throw new UnrecoverableError(code);
+      }
+      // BullMQ persists the message in Redis, so pass on only the safe code.
+      throw new Error(code);
+    }
+  };
+}
+
+export type SearchMode = 'keyword' | 'vector' | 'hybrid';
+export interface SearchRequest { query: string; mode?: SearchMode; limit?: number; categoryId?: string }
+export interface SearchHit {
+  documentId: string;
+  title: string;
+  version: number;
+  categoryId: string | null;
+  updatedAt: string;
+  score: number;
+}
+export interface SearchResult {
+  hits: SearchHit[];
+  mode: SearchMode;
+  degraded?: 'embedding_unavailable' | 'embedding_not_configured';
+}
+
+export class SearchError extends Error {
+  constructor(readonly code: string, readonly status: 400 | 503) {
+    super(code);
+    this.name = 'SearchError';
+  }
+}
+
+interface Source {
+  tenant_id: string;
+  document_id: string;
+  title: string;
+  version: number;
+  category_id: string | null;
+  updated_at: string;
+}
+
+/**
+ * `tenantId` MUST come from the authenticated session, never from the request body,
+ * query string, or an unverified header. Callers cannot supply Elasticsearch filters.
+ */
+export async function search(deps: Deps, tenantId: string, request: SearchRequest): Promise<SearchResult> {
+  assertId(tenantId, 'tenant_id');
+  const query = typeof request.query === 'string' ? request.query.trim() : '';
+  const mode = request.mode ?? 'keyword';
+  const limit = request.limit ?? 10;
+  if (!query || query.length > 1_000) throw new SearchError('invalid_query', 400);
+  if (!['keyword', 'vector', 'hybrid'].includes(mode)) throw new SearchError('invalid_mode', 400);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new SearchError('invalid_limit', 400);
+
+  let vector: number[] | undefined;
+  let degraded: SearchResult['degraded'];
+  if (mode !== 'keyword') {
+    if (!deps.embedder) {
+      if (mode === 'vector') throw new SearchError('vector_search_not_configured', 503);
+      degraded = 'embedding_not_configured';
+    } else {
+      try {
+        vector = await deps.embedder.embed(query);
+      } catch (error) {
+        log('query_embedding_failed', { error: errorCode(error) });
+        if (mode === 'vector') throw new SearchError('embedding_unavailable', 503);
+        degraded = 'embedding_unavailable';
+      }
+    }
+  }
+
+  const filter = [
+    { term: { tenant_id: tenantId } },
+    { term: { deleted: false } },
+    ...(request.categoryId ? [{ term: { category_id: request.categoryId } }] : []),
+  ];
+  const window = mode === 'hybrid' ? Math.max(50, limit * 4) : limit;
+  const common = {
+    index: deps.index,
+    routing: tenantId,
+    size: window,
+    _source: ['tenant_id', 'document_id', 'title', 'version', 'category_id', 'updated_at'],
+    allow_partial_search_results: false,
+    timeout: '5s',
+  };
+
+  async function run(body: object): Promise<Source[]> {
+    try {
+      const response = await deps.es.search<Source>({ ...common, ...body });
+      if (response.timed_out || response._shards.failed > 0) throw new Error('partial_results');
+      return response.hits.hits.map((hit) => {
+        // Defence in depth: fail closed if a foreign document ever comes back.
+        if (hit._source?.tenant_id !== tenantId) throw new Error('tenant_isolation_violation');
+        return hit._source;
+      });
+    } catch (error) {
+      log('search_failed', { error: errorCode(error), reason: error instanceof errors.ElasticsearchClientError ? 'client' : (error as Error).message });
+      throw new SearchError('search_unavailable', 503);
+    }
+  }
+
+  const lists: Array<Promise<Source[]>> = [];
+  if (mode !== 'vector') {
+    lists.push(run({
+      query: { bool: { filter, must: [{ multi_match: { query, fields: ['title^3', 'content'] } }] } },
+    }));
+  }
+  if (vector) {
+    lists.push(run({
+      knn: {
+        field: 'embedding',
+        query_vector: vector,
+        k: window,
+        num_candidates: Math.min(10_000, window * 4),
+        // Filter inside kNN, so it applies before the nearest neighbours are chosen.
+        filter: [...filter, { term: { embedding_model: deps.embedder!.model } }],
+      },
+    }));
+  }
+
+  // Reciprocal rank fusion. BM25 and cosine scores are not directly comparable.
+  const fused = new Map<string, SearchHit>();
+  for (const list of await Promise.all(lists)) {
+    list.forEach((source, rank) => {
+      const hit = fused.get(source.document_id) ?? {
+        documentId: source.document_id,
+        title: source.title,
+        version: source.version,
+        categoryId: source.category_id,
+        updatedAt: source.updated_at,
+        score: 0,
+      };
+      hit.score += 1 / (60 + rank + 1);
+      fused.set(source.document_id, hit);
     });
   }
-  return { realtime, bulk };
+  const hits = [...fused.values()]
+    .sort((a, b) => b.score - a.score || a.documentId.localeCompare(b.documentId))
+    .slice(0, limit);
+  return { hits, mode, ...(degraded ? { degraded } : {}) };
+}
+
+async function main() {
+  const admin = getWorkerClient();
+  const deps: Deps = { es: createElasticsearch(), embedder: createEmbedder(), index: indexName() };
+  await ensureIndex(deps);
+  const workers = createWorkers(createProcessor(deps, admin));
+  log('indexer_started', { embeddings: deps.embedder ? 'enabled' : 'disabled' });
+
+  const shutdown = async () => {
+    await workers.close();
+    await deps.es.close();
+  };
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    log('indexer_fatal', { error: errorCode(error), reason: (error as Error).message.slice(0, 120) });
+    process.exit(1);
+  });
 }

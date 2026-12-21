@@ -1,336 +1,396 @@
-import { useEffect, useMemo, useState } from "react";
-import { ArrowDownToLine, ArrowRight, Bell, BriefcaseBusiness, Check, ChevronDown, FileText, LayoutDashboard, LogOut, Search, Settings2, Sparkles, Upload, UserRound, X } from "lucide-react";
-import type { Session, User } from "@supabase/supabase-js";
-import { apiUrl, supabase } from "./client.js";
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import type { Session, User } from '@supabase/supabase-js';
+import { api, supabase } from './client';
+import type { Category, Membership, Mode, NewDocument, SearchHit } from './client';
 
-type Tenant = { role: string; tenant: { id: string; name: string } };
-type Result = { document?: { id?: string; title?: string; content?: string; category?: string; metadata?: Record<string, unknown> }; score?: number };
-type Category = "resume" | "business_record" | "general";
+const label = (c: string) => c.replace('_', ' ').replace(/^./, (s) => s.toUpperCase());
+const message = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong. Try again.');
+type Status = { busy?: boolean; error?: string; ok?: string };
 
-const categoryLabels: Record<Category, string> = {
-  resume: "People & resumes",
-  business_record: "Business records",
-  general: "General documents"
-};
-
-async function apiRequest<T>(session: Session, path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${apiUrl}/api${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${session.access_token}`,
-      ...init?.headers
-    }
-  });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error ?? "Request failed");
-  return body as T;
+function useAction() {
+  const [status, setStatus] = useState<Status>({});
+  async function run(task: () => Promise<string | void>) {
+    setStatus({ busy: true });
+    try { setStatus({ ok: (await task()) || undefined }); }
+    catch (e) { setStatus({ error: message(e) }); }
+  }
+  return [status, run] as const;
 }
 
-export function App() {
-  const [session, setSession] = useState<Session | null>(null);
-  const [user, setUser] = useState<User | null>(null);
-  const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [tenantId, setTenantId] = useState("");
-  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [tenantName, setTenantName] = useState("");
-  const [query, setQuery] = useState("");
-  const [mode, setMode] = useState<"keyword" | "semantic" | "hybrid">("hybrid");
-  const [category, setCategory] = useState<Category | "all">("all");
-  const [results, setResults] = useState<Result[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [authPage, setAuthPage] = useState(false);
-  const [activePage, setActivePage] = useState<"home" | "profile">("home");
-  const [profileName, setProfileName] = useState("");
-  const [showUpload, setShowUpload] = useState(false);
-  const [uploadCategory, setUploadCategory] = useState<Category>("general");
-  const [documentTitle, setDocumentTitle] = useState("");
-  const [documentText, setDocumentText] = useState("");
+function Note({ busy, error, ok }: Status) {
+  if (error) return <p className="note error" role="alert">{error}</p>;
+  if (busy || ok) return <p className="note" role="status">{busy ? 'Working…' : ok}</p>;
+  return null;
+}
 
+export default function App() {
+  const [session, setSession] = useState<Session | null | undefined>();
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
-      setUser(nextSession?.user ?? null);
-    });
-    return () => listener.subscription.unsubscribe();
+    const { data } = supabase.auth.onAuthStateChange((_event, s) => setSession(s));
+    return () => data.subscription.unsubscribe();
   }, []);
+  if (session === undefined) return <p className="center" role="status">Loading…</p>;
+  return session ? <Home key={session.user.id} user={session.user} /> : <Auth />;
+}
 
-  useEffect(() => {
-    if (!session) {
-      setUser(null);
-      setTenants([]);
-      setTenantId("");
-      return;
-    }
-    setUser(session.user);
-    setProfileName(String(session.user.user_metadata?.display_name ?? ""));
-    apiRequest<{ tenants: Tenant[] }>(session, "/tenants")
-      .then(({ tenants: values }) => {
-        setTenants(values);
-        setTenantId((current) => current || values[0]?.tenant.id || "");
-      })
-      .catch((error: Error) => setMessage(error.message));
-  }, [session]);
-
-  const activeTenant = useMemo(() => tenants.find((item) => item.tenant.id === tenantId), [tenants, tenantId]);
-
-  async function submitAuth(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setMessage("");
-    const result = authMode === "signup"
-      ? await supabase.auth.signUp({ email, password })
-      : await supabase.auth.signInWithPassword({ email, password });
-    setBusy(false);
-    if (result.error) {
-      setMessage(result.error.message);
-      return;
-    }
-    if (authMode === "signup" && !result.data.session) {
-      setMessage("Check your email to confirm your account, then sign in.");
-      return;
-    }
-    setAuthPage(false);
-  }
-
-  async function createTenant(event: React.FormEvent) {
-    event.preventDefault();
-    if (!session) return;
-    setBusy(true);
-    try {
-      const { tenant } = await apiRequest<{ tenant: { id: string; name: string } }>(session, "/tenants", {
-        method: "POST",
-        body: JSON.stringify({ name: tenantName })
-      });
-      setTenants((current) => [...current, { role: "owner", tenant }]);
-      setTenantId(tenant.id);
-      setTenantName("");
-      setMessage("Workspace created.");
-    } catch (error) {
-      setMessage((error as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function search(event?: React.FormEvent) {
-    event?.preventDefault();
-    if (!session || !tenantId || !query.trim()) return;
-    setBusy(true);
-    setMessage("");
-    const params = new URLSearchParams({ tenantId, q: query.trim(), mode });
-    if (category !== "all") params.set("category", category);
-    try {
-      const { results: found } = await apiRequest<{ results: Result[] }>(session, `/search?${params}`);
-      setResults(found);
-    } catch (error) {
-      setMessage((error as Error).message);
-      setResults([]);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function downloadDocument(result: Result) {
-    if (!result.document?.content || !result.document.title) return;
-    const url = URL.createObjectURL(new Blob([result.document.content], { type: "text/plain;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = result.document.title;
-    link.click();
-    URL.revokeObjectURL(url);
-  }
-
-  async function uploadDocument(event: React.FormEvent) {
-    event.preventDefault();
-    if (!session || !tenantId) return;
-    setBusy(true);
-    try {
-      await apiRequest(session, "/documents", {
-        method: "POST",
-        body: JSON.stringify({
-          tenantId,
-          document: { title: documentTitle, content: documentText, category: uploadCategory, metadata: {} }
-        })
-      });
-      setMessage("Document saved and queued for indexing.");
-      setDocumentTitle("");
-      setDocumentText("");
-      setShowUpload(false);
-    } catch (error) {
-      setMessage((error as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function uploadFiles(files?: FileList | null) {
-    if (!session || !tenantId || !files?.length) return;
-    if (files.length > 500) {
-      setMessage("Select no more than 500 files at a time.");
-      return;
-    }
-    setBusy(true);
-    try {
-      const documents = await Promise.all(Array.from(files, async (file) => {
-        const content = await file.text();
-        if (content.length > 100_000) {
-          throw new Error(`${file.name} exceeds the 100,000 character document limit.`);
-        }
-        return {
-          title: file.name,
-          content,
-          category: uploadCategory,
-          metadata: { fileName: file.name }
-        };
-      }));
-      const batches: typeof documents[] = [];
-      let batch: typeof documents = [];
-      for (const document of documents) {
-        const candidate = [...batch, document];
-        const body = JSON.stringify({ tenantId, documents: candidate });
-        if (candidate.length > 500 || new TextEncoder().encode(body).length > 1_500_000) {
-          if (!batch.length) throw new Error(`${document.title} is too large to upload.`);
-          batches.push(batch);
-          batch = [document];
-        } else {
-          batch = candidate;
-        }
-      }
-      if (batch.length) batches.push(batch);
-
-      let accepted = 0;
-      for (const documentsBatch of batches) {
-        const result = await apiRequest<{ accepted: number }>(session, "/documents/bulk", {
-          method: "POST",
-          body: JSON.stringify({ tenantId, documents: documentsBatch })
-        });
-        accepted += result.accepted;
-      }
-      setMessage(`${accepted} document${accepted === 1 ? "" : "s"} queued for indexing.`);
-      setShowUpload(false);
-    } catch (error) {
-      setMessage((error as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function saveProfile(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    const { data, error } = await supabase.auth.updateUser({
-      data: { display_name: profileName.trim() }
+function Auth() {
+  const [signUp, setSignUp] = useState(false);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [status, run] = useAction();
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    run(async () => {
+      const credentials = { email, password };
+      const { data, error } = signUp
+        ? await supabase.auth.signUp(credentials)
+        : await supabase.auth.signInWithPassword(credentials);
+      if (error) throw error;
+      if (signUp && !data.session) return 'Check your email to confirm your account, then sign in.';
     });
-    setBusy(false);
-    if (error) {
-      setMessage(error.message);
+  }
+  return (
+    <main className="auth">
+      <h1>Your team’s documents, searchable in one place</h1>
+      <form onSubmit={submit} className="panel">
+        <h2>{signUp ? 'Create an account' : 'Sign in'}</h2>
+        <label>Email<input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+        <label>Password<input type="password" autoComplete={signUp ? 'new-password' : 'current-password'} minLength={6} required value={password} onChange={(e) => setPassword(e.target.value)} /></label>
+        <button disabled={status.busy}>{signUp ? 'Create account' : 'Sign in'}</button>
+        <button type="button" className="link" onClick={() => setSignUp(!signUp)}>
+          {signUp ? 'I already have an account' : 'Create a new account'}
+        </button>
+        <Note {...status} />
+      </form>
+    </main>
+  );
+}
+
+function Home({ user }: { user: User }) {
+  const [tenants, setTenants] = useState<Membership[]>([]);
+  const [tenantId, setTenantId] = useState('');
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [categoryError, setCategoryError] = useState('');
+  const [name, setName] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [loading, run] = useAction();
+  const [creating, create] = useAction();
+  const [leaving, leave] = useAction();
+
+  const load = useCallback(() => run(async () => {
+    const t = await api.tenants();
+    setTenants(t.tenants);
+    setTenantId((id) => id || t.tenants[0]?.tenant.id || '');
+  }), []);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!tenantId) {
+      setCategories([]);
+      setCategoryError('');
       return;
     }
-    setUser(data.user);
-    setMessage("Profile updated.");
-  }
+    let active = true;
+    setCategoryError('');
+    api.categories(tenantId)
+      .then(({ data }) => { if (active) setCategories(data); })
+      .catch((error: unknown) => {
+        if (active) {
+          setCategories([]);
+          setCategoryError(message(error));
+        }
+      });
+    return () => { active = false; };
+  }, [tenantId]);
 
-  if (!session || authPage) {
-    return (
-      <main className="auth-shell">
-        <div className="auth-art">
-          <div className="brand"><span className="brand-mark">a</span><span>atlas</span></div>
-          <div className="auth-art-copy">
-            <div className="eyebrow"><span className="eyebrow-dot" />YOUR KNOWLEDGE, CONNECTED</div>
-            <h1>Find the signal<br />in your <em>information.</em></h1>
-            <p>A smarter home for your team's documents. Search by exact words or just describe what you're looking for.</p>
-            <div className="art-stat"><span className="stat-icon"><Sparkles size={16} /></span><span><b>One search. Every answer.</b><small>Across every workspace you belong to.</small></span></div>
-          </div>
-          <div className="auth-art-footer">BUILT FOR TEAMS THAT THINK AHEAD <span>✳</span> 2025</div>
-        </div>
-        <section className="auth-panel">
-          <div className="auth-topline"><span>WORKSPACE ACCESS</span><button className="text-button" onClick={() => setAuthPage(false)}>← Back to home</button></div>
-          <div className="auth-form-wrap">
-            <div className="mobile-brand"><span className="brand-mark">a</span> atlas</div>
-            <span className="form-kicker">{authMode === "login" ? "WELCOME BACK" : "GET STARTED"}</span>
-            <h2>{authMode === "login" ? "Sign in to Atlas" : "Create your account"}</h2>
-            <p className="form-subtitle">{authMode === "login" ? "Your team's knowledge is waiting." : "Bring your team's knowledge together."}</p>
-            <form onSubmit={submitAuth} className="auth-form">
-              <label>Email address<input type="email" autoComplete="email" placeholder="you@company.com" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>
-              <label>Password<input type="password" autoComplete={authMode === "login" ? "current-password" : "new-password"} placeholder="At least 8 characters" value={password} onChange={(event) => setPassword(event.target.value)} required minLength={8} /></label>
-              <button className="primary-button wide" disabled={busy}>{busy ? "Please wait…" : authMode === "login" ? "Sign in" : "Create account"}<ArrowRight size={16} /></button>
+  function addWorkspace(e: FormEvent) {
+    e.preventDefault();
+    create(async () => {
+      const clean = name.trim();
+      if (!clean) throw new Error('Enter a workspace name.');
+      const { tenant } = await api.createTenant(clean);
+      setTenants((list) => [...list, { role: 'owner', tenant }]);
+      setTenantId(tenant.id);
+      setName('');
+      return `Created ${tenant.name}.`;
+    });
+  }
+  const current = tenants.find((t) => t.tenant.id === tenantId);
+
+  return (
+    <>
+      <header>
+        <strong>{current?.tenant.name ?? 'Workspace'}</strong>
+        <span>{user.user_metadata.display_name || user.email}</span>
+        <button className="link" disabled={uploading} onClick={() => leave(async () => {
+          const { error } = await supabase.auth.signOut();
+          if (error) throw error;
+        })}>Sign out</button>
+      </header>
+      <Note {...leaving} />
+      <div className="layout">
+        <aside>
+          <section>
+            <h2>Workspace</h2>
+            <Note busy={loading.busy} error={loading.error} />
+            {loading.error && <button onClick={load}>Retry</button>}
+            {tenants.length > 0 && (
+              <label>Current workspace
+                <select value={tenantId} disabled={uploading} onChange={(e) => setTenantId(e.target.value)}>
+                  {tenants.map((t) => <option key={t.tenant.id} value={t.tenant.id}>{t.tenant.name} ({t.role})</option>)}
+                </select>
+              </label>
+            )}
+            <form onSubmit={addWorkspace}>
+              <label>New workspace name<input required minLength={1} maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /></label>
+              <button disabled={creating.busy || loading.busy || uploading}>Create workspace</button>
+              <Note {...creating} />
             </form>
-            {message && <div className="notice">{message}</div>}
-            <div className="auth-switch">{authMode === "login" ? "New to Atlas?" : "Already have an account?"} <button className="text-button strong" onClick={() => { setAuthMode(authMode === "login" ? "signup" : "login"); setMessage(""); }}>{authMode === "login" ? "Create an account" : "Sign in"}</button></div>
-            <div className="auth-security"><span className="security-shield">✓</span> Your data is encrypted and private to your workspace.</div>
-          </div>
-          <div className="auth-bottom">© 2025 Atlas Search <span>Privacy</span><span>Support</span></div>
-        </section>
-      </main>
-    );
+          </section>
+          <Profile user={user} />
+        </aside>
+        <main>
+          {categoryError && <p className="note error" role="alert">{categoryError}</p>}
+          {current ? (
+            <div key={tenantId}>
+              <Search tenantId={tenantId} categories={categories} />
+              <Upload tenantId={tenantId} categories={categories} locked={uploading} setLocked={setUploading} />
+              <Bulk tenantId={tenantId} categories={categories} locked={uploading} setLocked={setUploading} />
+            </div>
+          ) : !loading.busy && !loading.error && <p className="center">Create your first workspace to add and search documents.</p>}
+        </main>
+      </div>
+    </>
+  );
+}
+
+function Profile({ user }: { user: User }) {
+  const [name, setName] = useState<string>(user.user_metadata.display_name ?? '');
+  const [status, run] = useAction();
+  return (
+    <section>
+      <h2>Profile</h2>
+      <p>{user.email}</p>
+      <form onSubmit={(e) => {
+        e.preventDefault();
+        run(async () => {
+          const { error } = await supabase.auth.updateUser({ data: { display_name: name.trim() } });
+          if (error) throw error;
+          return 'Profile saved.';
+        });
+      }}>
+        <label>Display name<input value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
+        <button disabled={status.busy}>Save profile</button>
+        <Note {...status} />
+      </form>
+    </section>
+  );
+}
+
+type Scoped = { tenantId: string; categories: Category[] };
+
+function CategorySelect({ value, onChange, categories, all }: { value: string; onChange: (id: string) => void; categories: Category[]; all?: boolean }) {
+  return (
+    <label>Category
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        {all && <option value="">All categories</option>}
+        {!all && <option value="">Uncategorized</option>}
+        {categories.map((c) => <option key={c.id} value={c.id}>{label(c.name)}</option>)}
+      </select>
+    </label>
+  );
+}
+
+function Search({ tenantId, categories }: Scoped) {
+  const [q, setQ] = useState('');
+  const [mode, setMode] = useState<Mode>('keyword');
+  const [categoryId, setCategoryId] = useState('');
+  const [limit, setLimit] = useState(10);
+  const [results, setResults] = useState<SearchHit[]>();
+  const [status, run] = useAction();
+  const active = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => active.current?.abort(), []);
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    active.current?.abort();
+    const controller = (active.current = new AbortController());
+    setResults(undefined);
+    run(async () => {
+      try {
+        if (!q.trim()) throw new Error('Enter something to search for.');
+        const response = await api.search({ tenantId, q: q.trim(), mode, categoryId: categoryId || undefined, limit }, controller.signal);
+        if (!controller.signal.aborted) setResults(response.data.hits);
+        if (response.data.degraded) {
+          return response.data.degraded === 'embedding_not_configured'
+            ? 'Semantic search is not configured; showing keyword matches.'
+            : 'Semantic search is temporarily unavailable; showing keyword matches.';
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) throw err;
+      }
+    });
   }
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand sidebar-brand"><span className="brand-mark">a</span><span>atlas</span><span className="brand-beta">BETA</span></div>
-        <div className="workspace-switcher">
-          <div className="workspace-symbol">{activeTenant?.tenant.name.slice(0, 1).toUpperCase() ?? "A"}</div>
-          <div className="workspace-info"><b>{activeTenant?.tenant.name ?? "Your workspaces"}</b><small>{activeTenant?.role ?? "Choose a workspace"}</small></div>
-          {tenants.length > 1 && <select aria-label="Select workspace" value={tenantId} onChange={(event) => setTenantId(event.target.value)}>{tenants.map((item) => <option key={item.tenant.id} value={item.tenant.id}>{item.tenant.name}</option>)}</select>}
-          <ChevronDown size={15} className="muted" />
+    <section>
+      <h2>Search documents</h2>
+      <form onSubmit={submit}>
+        <label>Search for<input type="search" required value={q} onChange={(e) => setQ(e.target.value)} /></label>
+        <fieldset>
+          <legend>Search type</legend>
+          {(['keyword', 'semantic', 'hybrid'] as Mode[]).map((m) => (
+            <label key={m}><input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} />{label(m)}</label>
+          ))}
+        </fieldset>
+        <div className="row">
+          <CategorySelect all value={categoryId} onChange={setCategoryId} categories={categories} />
+          <label>Maximum results<input type="number" min={1} max={50} required value={limit} onChange={(e) => setLimit(Number(e.target.value))} /></label>
         </div>
-        <div className="side-label">WORKSPACE</div>
-        <button className={`nav-item ${activePage === "home" ? "active" : ""}`} onClick={() => setActivePage("home")}><LayoutDashboard size={17} /> Overview</button>
-        <button className="nav-item" onClick={() => { setActivePage("home"); setShowUpload(true); }}><FileText size={17} /> Documents <span className="nav-badge">+</span></button>
-        <div className="side-label category-heading">YOUR LIBRARY <button title="Add category"><Settings2 size={13} /></button></div>
-        {(Object.keys(categoryLabels) as Category[]).map((key, index) => <button key={key} className={`nav-item category-item ${category === key ? "selected" : ""}`} onClick={() => setCategory(category === key ? "all" : key)}><span className={`category-icon category-${index}`}><FileText size={14} /></span>{categoryLabels[key]}{category === key && <Check size={14} className="category-check" />}</button>)}
-        <div className="sidebar-bottom">
-          <div className="plan-card"><div className="plan-card-title"><span>✦</span> YOUR SEARCH SPACE</div><div className="plan-progress"><span /></div><div className="plan-meta"><span>Starter plan</span><span>Upgrade ↗</span></div></div>
-          <button className={`nav-item ${activePage === "profile" ? "active" : ""}`} onClick={() => setActivePage("profile")}><UserRound size={17} /> Profile</button>
-          <button className="profile-row" onClick={() => setActivePage("profile")}><div className="avatar">{(user?.email?.[0] ?? "U").toUpperCase()}</div><span className="profile-copy"><b>{profileName || user?.email?.split("@")[0]}</b><small>Personal account</small></span><ChevronDown size={15} /></button>
-        </div>
-      </aside>
+        <button disabled={status.busy}>Search</button>
+      </form>
+      <Note {...status} />
+      {!results && !status.busy && !status.error && <p>Enter a query to find documents in this workspace.</p>}
+      {results?.length === 0 && <p>No matches. Try other words, another category or a different search type.</p>}
+      {results && results.length > 0 && <p role="status">{results.length} result{results.length > 1 && 's'}</p>}
+      {results?.map((hit) => (
+        <article key={hit.documentId}>
+          <h3>{hit.title}</h3>
+          <small>{label(categories.find((c) => c.id === hit.categoryId)?.name ?? 'uncategorized')}, updated {new Date(hit.updatedAt).toLocaleDateString()}, score {hit.score.toFixed(3)}</small>
+        </article>
+      ))}
+    </section>
+  );
+}
 
-      <main className="main-content">
-        <header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{activePage === "profile" ? "Profile" : "Overview"}</b></div><div className="top-actions"><span className="online-indicator"><i /> All systems operational</span><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><button className="top-avatar" aria-label="Open profile" onClick={() => setActivePage("profile")}>{(user?.email?.[0] ?? "U").toUpperCase()}</button></div></header>
-        <div className="content-wrap">
-          {activePage === "profile" ? (
-            <section className="profile-page">
-              <div className="profile-page-heading"><div><div className="date-line">ACCOUNT SETTINGS</div><h1>Your profile</h1><p>Manage your personal account details.</p></div><button className="secondary-button" onClick={() => setActivePage("home")}>Back to workspace</button></div>
-              <div className="profile-card">
-                <div className="profile-card-title"><div className="large-avatar">{(profileName || user?.email?.[0] || "U").slice(0, 1).toUpperCase()}</div><div><h2>{profileName || user?.email?.split("@")[0]}</h2><p>{user?.email}</p></div></div>
-                <form className="profile-form" onSubmit={saveProfile}>
-                  <label>Display name<input value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="Your name" maxLength={100} /></label>
-                  <label>Email address<input value={user?.email ?? ""} readOnly /></label>
-                  <div className="profile-form-footer"><span>Email changes are managed through your Supabase account.</span><button className="primary-button" disabled={busy}>Save changes <Check size={14} /></button></div>
-                </form>
-                <div className="profile-workspaces"><h3>Workspace memberships</h3>{tenants.length ? tenants.map((item) => <div className="membership-row" key={item.tenant.id}><span className="workspace-symbol">{item.tenant.name.slice(0, 1).toUpperCase()}</span><span><b>{item.tenant.name}</b><small>{item.role}</small></span></div>) : <p>You are not a member of any workspace yet.</p>}</div>
-                <button className="signout-button" onClick={() => void supabase.auth.signOut()}><LogOut size={15} /> Sign out</button>
-              </div>
-              {message && <div className="notice notice-main">{message}<button aria-label="Dismiss" onClick={() => setMessage("")}><X size={15} /></button></div>}
-            </section>
-          ) : <>
-          <div className="welcome-row"><div><div className="date-line">{new Intl.DateTimeFormat("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" }).format(new Date()).toUpperCase()} <span className="date-star">✳</span></div><h1>Good morning, {profileName || user?.email?.split("@")[0] || "there"}<span className="wave">✦</span></h1><p>Here's what's happening in your workspace today.</p></div><button className="primary-button" onClick={() => setShowUpload(true)}><Upload size={15} /> Add documents</button></div>
-          {!tenants.length ? (
-            <section className="empty-workspace"><div className="empty-icon"><BriefcaseBusiness size={22} /></div><h2>Create your first workspace</h2><p>Workspaces keep your documents private and organized by team.</p><form className="inline-form" onSubmit={createTenant}><input placeholder="e.g. Acme Recruiting" value={tenantName} onChange={(event) => setTenantName(event.target.value)} minLength={2} required /><button className="primary-button" disabled={busy}>Create workspace <ArrowRight size={15} /></button></form></section>
-          ) : (
-            <>
-              <section className="hero-search">
-                <div className="hero-copy"><div className="hero-kicker"><span className="sparkle">✦</span> YOUR KNOWLEDGE, IN ONE PLACE</div><h2>What are you looking for?</h2><p>Search your team's documents by keyword or meaning.</p></div>
-                <form className="search-box" onSubmit={search}><Search size={19} /><input placeholder="Try “senior designer with fintech experience”" value={query} onChange={(event) => setQuery(event.target.value)} /><span className="search-shortcut">⌘ K</span><button type="submit" className="search-submit" disabled={busy}><ArrowRight size={18} /></button></form>
-                <div className="search-options"><div className="mode-toggle" aria-label="Search mode">{(["hybrid", "keyword", "semantic"] as const).map((item) => <button key={item} className={mode === item ? "active" : ""} onClick={() => setMode(item)} type="button">{item === "hybrid" ? <><Sparkles size={13} /> Smart</> : item === "keyword" ? "Keyword" : "Semantic"}</button>)}</div><div className="filter-label">FILTER BY <span>{category === "all" ? "All categories" : categoryLabels[category]}</span></div></div>
-              </section>
-              {message && <div className="notice notice-main">{message}<button aria-label="Dismiss" onClick={() => setMessage("")}><X size={15} /></button></div>}
-              <div className="section-heading"><div><h3>{query ? "Search results" : "Your workspace"}</h3><span>{query ? `${results.length} ${results.length === 1 ? "result" : "results"} found` : "A quick look at your knowledge base"}</span></div><button className="filter-button" onClick={() => setCategory(category === "all" ? "resume" : "all")}><Settings2 size={14} /> Filters <span className="filter-dot" /></button></div>
-              {results.length ? <div className="results-list">{results.map((result) => <article className="result-card" key={result.document?.id}><div className="result-icon"><FileText size={18} /></div><div className="result-copy"><h4>{result.document?.title}</h4><p>{result.document?.content?.slice(0, 220)}{(result.document?.content?.length ?? 0) > 220 ? "…" : ""}</p><div className="result-meta"><span>{categoryLabels[result.document?.category as Category] ?? result.document?.category}</span><span>Relevance {Math.round((result.score ?? 0) * 100)}%</span></div></div><button className="icon-button" aria-label="Download document" onClick={() => downloadDocument(result)}><ArrowDownToLine size={16} /></button></article>)}</div> : query ? <div className="no-results"><Search size={20} /><b>No matches yet</b><span>Try a different query, category, or search mode.</span></div> : <div className="welcome-grid"><div className="welcome-card welcome-card-large"><div className="welcome-card-top"><span className="welcome-card-icon purple"><Sparkles size={16} /></span><span className="mini-pill">GETTING STARTED</span></div><h3>Make your knowledge<br />work harder.</h3><p>Add your first documents and search across them in one place.</p><button className="card-link" onClick={() => setShowUpload(true)}>Add your first document <ArrowRight size={14} /></button><div className="abstract-lines"><i /><i /><i /></div></div><div className="welcome-card"><div className="welcome-card-top"><span className="welcome-card-icon amber"><BriefcaseBusiness size={16} /></span><span className="mini-pill">TEAM SPACE</span></div><h3>{activeTenant?.tenant.name}</h3><p>Your workspace is private to members you invite.</p><div className="team-avatars"><span>{(user?.email?.[0] ?? "U").toUpperCase()}</span><span>+</span><small>Invite teammates</small></div></div><div className="welcome-card"><div className="welcome-card-top"><span className="welcome-card-icon mint"><UserRound size={16} /></span><span className="mini-pill">YOUR PROFILE</span></div><h3>Personalize your space</h3><p>Manage your account and keep your workspace in order.</p><button className="card-link" onClick={() => setActivePage("profile")}>View account settings <ArrowRight size={14} /></button></div></div>}
-              <div className="lower-note"><span className="note-icon">✦</span><span><b>Your workspace is just getting started.</b> Search results appear here as your team adds documents.</span><button onClick={() => setShowUpload(true)}>Add your first document <ArrowRight size={13} /></button></div>
-            </>
-          )}
-          </>}
-        </div>
-      </main>
-      {showUpload && <div className="modal-backdrop" onClick={() => setShowUpload(false)}><section className="upload-modal" onClick={(event) => event.stopPropagation()}><div className="modal-heading"><div><span className="form-kicker">GROW YOUR KNOWLEDGE BASE</span><h2>Add documents</h2></div><button className="icon-button" onClick={() => setShowUpload(false)} aria-label="Close"><X size={18} /></button></div><div className="upload-tabs"><button className="active">Write a document</button><button onClick={() => document.getElementById("file-input")?.click()}><Upload size={14} /> Upload text files</button><input id="file-input" type="file" accept=".txt,.md,.csv" multiple hidden onChange={(event) => void uploadFiles(event.target.files)} /></div><form onSubmit={uploadDocument} className="document-form"><label>Title<input placeholder="Give your document a name" value={documentTitle} onChange={(event) => setDocumentTitle(event.target.value)} required /></label><label>Category<select value={uploadCategory} onChange={(event) => setUploadCategory(event.target.value as Category)}>{Object.entries(categoryLabels).map(([key, value]) => <option value={key} key={key}>{value}</option>)}</select></label><label>Content<textarea rows={7} placeholder="Paste or type your document content…" value={documentText} onChange={(event) => setDocumentText(event.target.value)} required /></label><div className="modal-footer"><span>Bulk text uploads support up to 500 files per selection.</span><button className="primary-button" disabled={busy}>Save document <ArrowRight size={15} /></button></div></form></section></div>}
-    </div>
+async function readText(file: File) {
+  if (!/\.(txt|md|csv)$/i.test(file.name)) throw new Error('use a .txt, .md or .csv file');
+  if (file.size > 400_000) throw new Error('over the 100,000 character limit');
+  let text: string;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()); }
+  catch { throw new Error('could not be read as UTF-8 text'); }
+  if (!text.trim()) throw new Error('file is empty');
+  if (text.length > 100_000) throw new Error('over the 100,000 character limit');
+  return text;
+}
+const titleFrom = (file: File) => (file.name.replace(/\.[^.]+$/, '') || file.name).slice(0, 300);
+
+type Uploader = Scoped & { locked: boolean; setLocked: (v: boolean) => void };
+
+function Upload({ tenantId, categories, locked, setLocked }: Uploader) {
+  const [title, setTitle] = useState('');
+  const [content, setContent] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [source, setSource] = useState('');
+  const [status, run] = useAction();
+
+  function pick(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    run(async () => {
+      const text = await readText(file).catch((e) => { throw new Error(`${file.name}: ${message(e)}.`); });
+      setContent(text);
+      setSource(file.name);
+      setTitle((t) => t || titleFrom(file));
+      return `Loaded ${file.name}. Review it, then add the document.`;
+    });
+  }
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setLocked(true);
+    run(async () => {
+      if (!title.trim() || !content.trim()) throw new Error('Add a title and some content.');
+      const { data: d } = await api.addDocument(tenantId, {
+        title: title.trim(),
+        content,
+        category_id: categoryId || null,
+        metadata: source ? { filename: source } : {},
+      });
+      setTitle(''); setContent(''); setSource('');
+      return `Added “${d.title}”.`;
+    }).finally(() => setLocked(false));
+  }
+
+  return (
+    <section>
+      <h2>Add a document</h2>
+      <form onSubmit={submit}>
+        <label>Fill from a file (optional)<input type="file" accept=".txt,.md,.csv" onChange={(e) => pick(e.target)} /></label>
+        <label>Title<input required maxLength={300} value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+        <label>Content<textarea required maxLength={100000} rows={6} value={content} onChange={(e) => setContent(e.target.value)} /></label>
+        <CategorySelect value={categoryId} onChange={setCategoryId} categories={categories} />
+        <button disabled={locked || status.busy}>Add document</button>
+        <Note {...status} />
+      </form>
+    </section>
+  );
+}
+
+const size = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length;
+
+function Bulk({ tenantId, categories, locked, setLocked }: Uploader) {
+  const [files, setFiles] = useState<File[]>([]);
+  const [categoryId, setCategoryId] = useState('');
+  const [skipped, setSkipped] = useState<string[]>([]);
+  const [status, run] = useAction();
+  const input = useRef<HTMLInputElement>(null);
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setLocked(true);
+    setSkipped([]);
+    run(async () => {
+      type Item = { file: File; doc: NewDocument };
+      const batches: Item[][] = [];
+      const bad: string[] = [];
+      let batch: Item[] = [];
+      let bytes = 0;
+      for (const file of files) {
+        try {
+          const doc: NewDocument = {
+            title: titleFrom(file),
+            content: await readText(file),
+            category_id: categoryId || null,
+            metadata: { filename: file.name },
+          };
+          const n = size(doc) + 1;
+          if (batch.length === 500 || (batch.length && bytes + n > 1_400_000)) {
+            batches.push(batch); batch = []; bytes = 0;
+          }
+          batch.push({ file, doc }); bytes += n;
+        } catch (err) { bad.push(`${file.name}: ${message(err)}`); }
+      }
+      if (batch.length) batches.push(batch);
+      setSkipped(bad);
+      if (!batches.length) throw new Error('No files could be imported.');
+
+      let accepted = 0;
+      for (let i = 0; i < batches.length; i++) {
+        try { accepted += (await api.addDocuments(tenantId, batches[i].map((x) => x.doc))).accepted; }
+        catch (err) {
+          setFiles(batches.slice(i).flat().map((x) => x.file));
+          if (input.current) input.current.value = '';
+          throw new Error(`${accepted} accepted before an error: ${message(err)} Unconfirmed files remain queued. If the connection dropped, search before retrying to avoid duplicates.`);
+        }
+      }
+      setFiles([]);
+      if (input.current) input.current.value = '';
+      return `${accepted} document${accepted === 1 ? '' : 's'} accepted.`;
+    }).finally(() => setLocked(false));
+  }
+
+  return (
+    <section>
+      <h2>Import several files</h2>
+      <form onSubmit={submit}>
+        <label>Text files<input ref={input} type="file" multiple accept=".txt,.md,.csv" onChange={(e) => setFiles(Array.from(e.target.files ?? []))} /></label>
+        <CategorySelect value={categoryId} onChange={setCategoryId} categories={categories} />
+        <p>{files.length ? `${files.length} file${files.length > 1 ? 's' : ''} queued.` : 'No files chosen. Each file becomes one document.'}</p>
+        <button disabled={locked || !files.length}>Import files</button>
+        <Note {...status} />
+        {skipped.length > 0 && <div className="note error"><p>Skipped files:</p><ul>{skipped.map((s, i) => <li key={i}>{s}</li>)}</ul></div>}
+      </form>
+    </section>
   );
 }

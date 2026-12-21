@@ -14,13 +14,13 @@ Starter monorepo for tenant-scoped document management with React, Express, Supa
 
 Requirements: Node.js 20+, npm, Docker, and a Supabase project.
 
-1. Copy `apps/api/.env.example` to `apps/api/.env` and set Supabase URL, anon key, service-role key, and JWT secret. Copy `apps/web/.env.example` to `apps/web/.env` and set the public Supabase URL and anon key.
+1. Copy `apps/api/.env.example` to `apps/api/.env` and set the Supabase URL and public anon key. Copy `apps/api/.env.worker.example` to `apps/api/.env.worker` and set the service-role key for the isolated background worker processes only. Copy `apps/web/.env.example` to `apps/web/.env` and set the public Supabase URL and publishable/anon key.
 2. Start local infrastructure: `docker compose up -d`.
-3. Apply `supabase/migrations/0001_platform.sql` to your Supabase project using the Supabase CLI or SQL editor.
+3. Apply `supabase/migrations/0001_platform.sql` and `0002_indexing_lanes_and_default_categories.sql` to your Supabase project using the Supabase CLI or SQL editor, in order.
 4. Install and start: `npm install` then `npm run dev`.
 5. Create an account and tenant from the UI. Documents are created in the tenant selected by the authenticated user.
 
-The API uses the service-role key only for outbox relay/worker operations. User-facing document operations use the user's access token and are protected by database RLS. Never expose the service-role key to the browser. When configured, the embedding provider receives document text and search queries; review its data-handling terms before sending sensitive content.
+The HTTP API process uses only the public Supabase key; user-facing database operations use the user's access token and are protected by database RLS. Only the separate indexing worker and outbox relay processes use the service-role key to read source documents and call worker-only RPCs. Never expose the service-role key to the browser or API process environment. The browser accepts `VITE_SUPABASE_PUBLISHABLE_KEY` (or legacy `VITE_SUPABASE_ANON_KEY`). When configured, the embedding provider receives document text and search queries; review its data-handling terms before sending sensitive content.
 
 ## Environment
 
@@ -30,11 +30,14 @@ See the `.env.example` files. Semantic search and vector indexing require an Ope
 
 - `POST /api/tenants` — create a tenant and make the caller its owner.
 - `GET /api/tenants` — list caller's tenant memberships.
-- `GET /api/categories` — available document categories.
-- `POST /api/documents` — create a document and enqueue an interactive index event.
-- `POST /api/documents/bulk` — create up to 500 documents and enqueue a background import.
-- `GET /api/search` — keyword, semantic, or hybrid search, scoped to a tenant.
+- `GET /api/tenants/:tenantId/categories` — list tenant categories.
+- `POST /api/tenants/:tenantId/categories` — create a category (owner/admin).
+- `POST /api/tenants/:tenantId/documents` — create a document and enqueue interactive indexing.
+- `POST /api/tenants/:tenantId/documents/bulk` — create up to 500 documents per request and enqueue a bulk import.
+- `GET /api/tenants/:tenantId/search?q=...&mode=keyword|semantic|hybrid&category_id=...` — Elasticsearch search. The category filter is optional.
 - `GET /api/health` — API health.
+
+Tenant creation seeds `resume`, `business_record`, and `general` categories. API user responses use the caller's Supabase JWT; worker processes use their separate `.env.worker` credentials to claim and complete outbox work.
 
 All tenant IDs are checked against the caller's membership. Search filters are assembled server-side and cannot be removed by clients.
 

@@ -7,7 +7,7 @@
     "apps/web"
   ],
   "scripts": {
-    "dev": "concurrently -k -n api,web -c blue,green \"npm run dev -w @platform/api\" \"npm run dev -w @platform/web\"",
+    "dev": "concurrently -k -n api,indexer,relay,web -c blue,cyan,yellow,green \"npm run dev -w @platform/api\" \"npm run worker:indexer -w @platform/api\" \"npm run worker:relay -w @platform/api\" \"npm run dev -w @platform/web\"",
     "build": "npm run build -w @platform/api && npm run build -w @platform/web",
     "typecheck": "npm run typecheck -w @platform/api && npm run typecheck -w @platform/web"
   },
