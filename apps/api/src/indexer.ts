@@ -65,6 +65,13 @@ export async function ensureIndex({ es, embedder, index }: Deps): Promise<void> 
                 exact: { type: 'keyword', ignore_above: 256 },
               },
             },
+            filename: {
+              type: 'text',
+              fields: { exact: { type: 'keyword', ignore_above: 256 } },
+            },
+            has_file: { type: 'boolean' },
+            mime_type: { type: 'keyword' },
+            file_size_bytes: { type: 'long' },
             content: {
               type: 'text',
               analyzer: 'filename_text',
@@ -82,6 +89,15 @@ export async function ensureIndex({ es, embedder, index }: Deps): Promise<void> 
       if (!errorCode(error).includes('resource_already_exists_exception')) throw error;
     }
   }
+  await es.indices.putMapping({
+    index,
+    properties: {
+      filename: { type: 'text', fields: { exact: { type: 'keyword', ignore_above: 256 } } },
+      has_file: { type: 'boolean' },
+      mime_type: { type: 'keyword' },
+      file_size_bytes: { type: 'long' },
+    },
+  });
   const mappings = Object.values(await es.indices.getMapping({ index }));
   for (const { mappings: mapping } of mappings) {
     if (!mapping._routing?.required) throw new Error('index_must_require_routing');
@@ -124,7 +140,7 @@ export async function syncDocument(deps: Deps, admin: SupabaseClient, job: Index
   const { tenantId, documentId, version: eventVersion } = job;
   const { data: row, error } = await admin
     .from('documents')
-    .select('id,tenant_id,version,title,content,category_id,updated_at')
+    .select('id,tenant_id,version,title,content,category_id,updated_at,metadata,mime_type,file_size_bytes,storage_path')
     .eq('tenant_id', tenantId)
     .eq('id', documentId)
     .maybeSingle();
@@ -142,9 +158,13 @@ export async function syncDocument(deps: Deps, admin: SupabaseClient, job: Index
   await write(deps, tenantId, documentId, version, {
     deleted: false,
     title: row.title,
+    filename: typeof row.metadata?.filename === 'string' ? row.metadata.filename : row.title,
     content: row.content,
     category_id: row.category_id,
     updated_at: row.updated_at,
+    has_file: Boolean(row.storage_path),
+    ...(row.mime_type ? { mime_type: row.mime_type } : {}),
+    ...(row.file_size_bytes !== null ? { file_size_bytes: row.file_size_bytes } : {}),
     ...vector,
   });
 }
@@ -196,6 +216,7 @@ export interface SearchHit {
   title: string;
   version: number;
   categoryId: string | null;
+  hasFile: boolean;
   updatedAt: string;
   score: number;
 }
@@ -216,9 +237,13 @@ interface Source {
   tenant_id: string;
   document_id: string;
   title: string;
+  filename?: string;
   version: number;
   category_id: string | null;
   updated_at: string;
+  has_file?: boolean;
+  mime_type?: string;
+  file_size_bytes?: number;
 }
 
 /**
@@ -261,7 +286,7 @@ export async function search(deps: Deps, tenantId: string, request: SearchReques
     index: deps.index,
     routing: tenantId,
     size: window,
-    _source: ['tenant_id', 'document_id', 'title', 'version', 'category_id', 'updated_at'],
+    _source: ['tenant_id', 'document_id', 'title', 'filename', 'version', 'category_id', 'updated_at', 'has_file', 'mime_type', 'file_size_bytes'],
     allow_partial_search_results: false,
     timeout: '5s',
   };
@@ -291,7 +316,7 @@ export async function search(deps: Deps, tenantId: string, request: SearchReques
             {
               multi_match: {
                 query,
-                fields: ['title.exact^6', 'title^4', 'content^1'],
+                fields: ['title.exact^6', 'title^4', 'filename.exact^6', 'filename^4', 'content^1'],
                 type: 'best_fields',
                 fuzziness: 'AUTO',
               },
@@ -299,6 +324,7 @@ export async function search(deps: Deps, tenantId: string, request: SearchReques
           ],
           should: [
             { match_phrase: { title: { query, boost: 4 } } },
+            { match_phrase: { filename: { query, boost: 4 } } },
             { match_phrase: { content: { query, boost: 2 } } },
           ],
         },
@@ -327,6 +353,7 @@ export async function search(deps: Deps, tenantId: string, request: SearchReques
         title: source.title,
         version: source.version,
         categoryId: source.category_id,
+        hasFile: Boolean(source.has_file),
         updatedAt: source.updated_at,
         score: 0,
       };

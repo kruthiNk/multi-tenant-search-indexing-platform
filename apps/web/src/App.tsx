@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { api, supabase } from './client';
-import type { Category, Membership, Mode, NewDocument, SearchHit } from './client';
+import type { Category, Membership, Mode, NewFileDocument, SearchHit } from './client';
 
 const label = (c: string) => c.replace('_', ' ').replace(/^./, (s) => s.toUpperCase());
 const message = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong. Try again.');
@@ -257,77 +257,121 @@ function Search({ tenantId, categories }: Scoped) {
         <article key={hit.documentId}>
           <h3>{hit.title}</h3>
           <small>{label(categories.find((c) => c.id === hit.categoryId)?.name ?? 'uncategorized')}, updated {new Date(hit.updatedAt).toLocaleDateString()}, score {hit.score.toFixed(3)}</small>
+          {hit.hasFile && <button type="button" onClick={() => {
+            void api.downloadUrl(tenantId, hit.documentId)
+              .then((url) => window.location.assign(url))
+              .catch((error: unknown) => window.alert(message(error)));
+          }}>Open file</button>}
         </article>
       ))}
     </section>
   );
 }
 
-async function readText(file: File) {
-  if (!/\.(txt|md|csv)$/i.test(file.name)) throw new Error('use a .txt, .md or .csv file');
-  if (file.size > 400_000) throw new Error('over the 100,000 character limit');
-  let text: string;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()); }
-  catch { throw new Error('could not be read as UTF-8 text'); }
-  if (!text.trim()) throw new Error('file is empty');
-  if (text.length > 100_000) throw new Error('over the 100,000 character limit');
-  return text;
-}
-const titleFrom = (file: File) => (file.name.replace(/\.[^.]+$/, '') || file.name).slice(0, 300);
+const acceptedMimeTypes: Record<string, string> = {
+  '.txt': 'text/plain',
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.csv': 'text/csv',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
+const fileExtension = (file: File) => file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+const fileMimeType = (file: File) => {
+  const mime = acceptedMimeTypes[fileExtension(file)];
+  if (!mime) throw new Error('Supported files: TXT, PDF, DOC, DOCX, CSV, XLSX, PNG and JPEG.');
+  if (file.size === 0 || file.size > 25 * 1024 * 1024) throw new Error('Files must be between 1 byte and 25 MiB.');
+  return mime;
+};
+const titleFrom = (file: File) => file.name.slice(0, 300);
+const filePath = (tenantId: string, id: string, file: File) => `${tenantId}/${id}/${id}${fileExtension(file)}`;
+const fileDocument = (tenantId: string, file: File, categoryId: string) => {
+  const id = crypto.randomUUID();
+  const mime_type = fileMimeType(file);
+  return {
+    id,
+    mime_type,
+    document: {
+      id,
+      title: titleFrom(file),
+      category_id: categoryId || null,
+      metadata: { filename: file.name },
+      mime_type,
+      file_size_bytes: file.size,
+      storage_path: filePath(tenantId, id, file),
+    },
+  };
+};
 
 type Uploader = Scoped & { locked: boolean; setLocked: (v: boolean) => void };
 
 function Upload({ tenantId, categories, locked, setLocked }: Uploader) {
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
+  const [file, setFile] = useState<File | null>(null);
   const [categoryId, setCategoryId] = useState('');
-  const [source, setSource] = useState('');
   const [status, run] = useAction();
 
-  function pick(input: HTMLInputElement) {
-    const file = input.files?.[0];
-    input.value = '';
-    if (!file) return;
-    run(async () => {
-      const text = await readText(file).catch((e) => { throw new Error(`${file.name}: ${message(e)}.`); });
-      setContent(text);
-      setSource(file.name);
-      setTitle((t) => t || titleFrom(file));
-      return `Loaded ${file.name}. Review it, then add the document.`;
-    });
+  function pick(selected: File | undefined) {
+    if (!selected) return;
+    try {
+      fileMimeType(selected);
+      setFile(selected);
+      setTitle((current) => current || titleFrom(selected));
+      setContent('');
+    } catch (error) {
+      run(async () => { throw error; });
+    }
   }
   function submit(e: FormEvent) {
     e.preventDefault();
     setLocked(true);
     run(async () => {
-      if (!title.trim() || !content.trim()) throw new Error('Add a title and some content.');
-      const { data: d } = await api.addDocument(tenantId, {
+      if (file) {
+        const entry = fileDocument(tenantId, file, categoryId);
+        await api.uploadFile(entry.document.storage_path, file, entry.mime_type);
+        let data: { title: string };
+        try {
+          ({ data } = await api.addFileDocument(tenantId, entry.document));
+        } catch (error) {
+          throw new Error(`${message(error)} The uploaded file was retained because the API outcome may be uncertain.`);
+        }
+        setFile(null); setTitle(''); setContent('');
+        return `Uploaded “${data.title}”.`;
+      }
+      if (!title.trim() || !content.trim()) throw new Error('Choose a file or enter a title and some content.');
+      const { data } = await api.addDocument(tenantId, {
         title: title.trim(),
         content,
         category_id: categoryId || null,
-        metadata: source ? { filename: source } : {},
+        metadata: {},
       });
-      setTitle(''); setContent(''); setSource('');
-      return `Added “${d.title}”.`;
+      setTitle(''); setContent('');
+      return `Added “${data.title}”.`;
     }).finally(() => setLocked(false));
   }
 
   return (
     <section>
-      <h2>Add a document</h2>
+      <h2>Live upload</h2>
       <form onSubmit={submit}>
-        <label>Fill from a file (optional)<input type="file" accept=".txt,.md,.csv" onChange={(e) => pick(e.target)} /></label>
+        <label>Choose a file<input type="file" accept=".txt,.pdf,.doc,.docx,.csv,.xlsx,.png,.jpg,.jpeg" onChange={(e) => {
+          pick(e.target.files?.[0]);
+          e.currentTarget.value = '';
+        }} /></label>
+        {file && <p>{file.name} ({Math.ceil(file.size / 1024)} KiB)</p>}
         <label>Title<input required maxLength={300} value={title} onChange={(e) => setTitle(e.target.value)} /></label>
-        <label>Content<textarea required maxLength={100000} rows={6} value={content} onChange={(e) => setContent(e.target.value)} /></label>
+        {!file && <label>Content<textarea required maxLength={100000} rows={6} value={content} onChange={(e) => setContent(e.target.value)} /></label>}
         <CategorySelect value={categoryId} onChange={setCategoryId} categories={categories} />
-        <button disabled={locked || status.busy}>Add document</button>
+        <button disabled={locked || status.busy}>{file ? 'Upload file' : 'Add document'}</button>
         <Note {...status} />
       </form>
     </section>
   );
 }
-
-const size = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length;
 
 function Bulk({ tenantId, categories, locked, setLocked }: Uploader) {
   const [files, setFiles] = useState<File[]>([]);
@@ -341,24 +385,14 @@ function Bulk({ tenantId, categories, locked, setLocked }: Uploader) {
     setLocked(true);
     setSkipped([]);
     run(async () => {
-      type Item = { file: File; doc: NewDocument };
-      const batches: Item[][] = [];
+      const batches: File[][] = [];
       const bad: string[] = [];
-      let batch: Item[] = [];
-      let bytes = 0;
+      let batch: File[] = [];
       for (const file of files) {
         try {
-          const doc: NewDocument = {
-            title: titleFrom(file),
-            content: await readText(file),
-            category_id: categoryId || null,
-            metadata: { filename: file.name },
-          };
-          const n = size(doc) + 1;
-          if (batch.length === 500 || (batch.length && bytes + n > 1_400_000)) {
-            batches.push(batch); batch = []; bytes = 0;
-          }
-          batch.push({ file, doc }); bytes += n;
+          fileMimeType(file);
+          if (batch.length === 100) { batches.push(batch); batch = []; }
+          batch.push(file);
         } catch (err) { bad.push(`${file.name}: ${message(err)}`); }
       }
       if (batch.length) batches.push(batch);
@@ -367,11 +401,29 @@ function Bulk({ tenantId, categories, locked, setLocked }: Uploader) {
 
       let accepted = 0;
       for (let i = 0; i < batches.length; i++) {
-        try { accepted += (await api.addDocuments(tenantId, batches[i].map((x) => x.doc))).accepted; }
-        catch (err) {
-          setFiles(batches.slice(i).flat().map((x) => x.file));
+        const uploaded: string[] = [];
+        const docs: NewFileDocument[] = [];
+        try {
+          for (const file of batches[i]) {
+            const entry = fileDocument(tenantId, file, categoryId);
+            await api.uploadFile(entry.document.storage_path, file, entry.mime_type);
+            uploaded.push(entry.document.storage_path);
+            docs.push(entry.document);
+          }
+        } catch (err) {
+          let cleanupMessage = '';
+          try { await api.removeFiles(uploaded); }
+          catch (cleanupError) { cleanupMessage = ` Storage cleanup failed: ${message(cleanupError)}.`; }
+          setFiles(batches.slice(i).flat());
           if (input.current) input.current.value = '';
-          throw new Error(`${accepted} accepted before an error: ${message(err)} Unconfirmed files remain queued. If the connection dropped, search before retrying to avoid duplicates.`);
+          throw new Error(`${accepted} accepted before an upload error: ${message(err)}.${cleanupMessage}`);
+        }
+        try {
+          accepted += (await api.addFileDocuments(tenantId, docs)).accepted;
+        } catch (err) {
+          setFiles(batches.slice(i).flat());
+          if (input.current) input.current.value = '';
+          throw new Error(`${accepted} accepted before an error: ${message(err)} Stored files were retained because the request outcome may be uncertain.`);
         }
       }
       setFiles([]);
@@ -384,7 +436,7 @@ function Bulk({ tenantId, categories, locked, setLocked }: Uploader) {
     <section>
       <h2>Import several files</h2>
       <form onSubmit={submit}>
-        <label>Text files<input ref={input} type="file" multiple accept=".txt,.md,.csv" onChange={(e) => setFiles(Array.from(e.target.files ?? []))} /></label>
+        <label>Files<input ref={input} type="file" multiple accept=".txt,.pdf,.doc,.docx,.csv,.xlsx,.png,.jpg,.jpeg" onChange={(e) => setFiles(Array.from(e.target.files ?? []))} /></label>
         <CategorySelect value={categoryId} onChange={setCategoryId} categories={categories} />
         <p>{files.length ? `${files.length} file${files.length > 1 ? 's' : ''} queued.` : 'No files chosen. Each file becomes one document.'}</p>
         <button disabled={locked || !files.length}>Import files</button>

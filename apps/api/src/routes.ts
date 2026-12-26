@@ -23,6 +23,7 @@
  */
 import { Router, type Request, type RequestHandler, type Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { z } from 'zod';
 import { getAuth, getTenantContext, requireTenantMember } from './auth.js';
 import { DB } from './config.js';
 import { search as searchIndex, SearchError, type Deps as SearchDeps } from './indexer.js';
@@ -31,6 +32,7 @@ import {
   BulkCreateDocumentsBodySchema,
   CreateCategoryBodySchema,
   CreateDocumentBodySchema,
+  CreateFileDocumentBodySchema,
   CreateTenantBodySchema,
   HttpError,
   PaginationQuerySchema,
@@ -164,6 +166,84 @@ async function createDocument(req: Request, res: Response): Promise<void> {
   res.status(201).json({ data: row });
 }
 
+const allowedFileTypes: Record<string, string> = {
+  '.txt': 'text/plain',
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.csv': 'text/csv',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
+
+function validateStoragePath(path: string, tenantId: string, documentId: string): void {
+  const prefix = `${tenantId}/${documentId}/`;
+  const filename = path.startsWith(prefix) ? path.slice(prefix.length) : '';
+  if (!filename || filename.includes('/') || filename.includes('\\') || filename === '.' || filename === '..') {
+    throw new HttpError(400, 'invalid_storage_path', 'Invalid document storage path.');
+  }
+  const extension = filename.slice(filename.lastIndexOf('.')).toLowerCase();
+  if (!allowedFileTypes[extension]) {
+    throw new HttpError(400, 'unsupported_file_type', 'This file type is not supported.');
+  }
+}
+
+async function createFileDocument(req: Request, res: Response): Promise<void> {
+  const { auth, tenantId } = getTenantContext(req);
+  const body = parse(CreateFileDocumentBodySchema, req.body, 'body');
+  validateStoragePath(body.storage_path, tenantId, body.id);
+  const extension = body.storage_path.slice(body.storage_path.lastIndexOf('.')).toLowerCase();
+  if (allowedFileTypes[extension] !== body.mime_type) {
+    throw new HttpError(400, 'invalid_mime_type', 'The file extension and MIME type do not match.');
+  }
+  if (body.category_id) await assertCategoriesInTenant(auth.db, tenantId, [body.category_id]);
+
+  const row = unwrap(
+    await auth.db
+      .from(DB.tables.documents)
+      .insert({
+        id: body.id,
+        tenant_id: tenantId,
+        title: body.title,
+        content: '',
+        category_id: body.category_id ?? null,
+        metadata: body.metadata,
+        mime_type: body.mime_type,
+        file_size_bytes: body.file_size_bytes,
+        storage_path: body.storage_path,
+      })
+      .select('id,title,category_id,mime_type,file_size_bytes,created_at,updated_at')
+      .single(),
+  );
+  res.status(201).json({ data: row });
+}
+
+async function downloadDocument(req: Request, res: Response): Promise<void> {
+  const { auth, tenantId } = getTenantContext(req);
+  const id = parse(z.string().uuid(), req.params.id, 'params');
+  const row = unwrap(
+    await auth.db
+      .from(DB.tables.documents)
+      .select('storage_path')
+      .eq('tenant_id', tenantId)
+      .eq('id', id)
+      .maybeSingle(),
+  ) as { storage_path: string | null } | null;
+  if (!row?.storage_path) throw new HttpError(404, 'file_not_found', 'This document has no stored file.');
+
+  const { data, error } = await auth.db.storage
+    .from('opusday-documents')
+    .createSignedUrl(row.storage_path, 60);
+  if (error || !data?.signedUrl) {
+    throw new HttpError(503, 'download_unavailable', 'Could not create a temporary download link.', {
+      originalError: error,
+    });
+  }
+  res.json({ url: data.signedUrl, expires_in: 60 });
+}
+
 async function bulkCreateDocuments(req: Request, res: Response): Promise<void> {
   const { auth, tenantId } = getTenantContext(req);
   // The schema is strict and only whitelisted fields survive, so p_documents
@@ -180,6 +260,36 @@ async function bulkCreateDocuments(req: Request, res: Response): Promise<void> {
     }),
   );
 
+  res.status(202).json({ accepted: Array.isArray(result) ? result.length : 0 });
+}
+
+async function bulkCreateFileDocuments(req: Request, res: Response): Promise<void> {
+  const { auth, tenantId } = getTenantContext(req);
+  const { documents } = parse(
+    z.object({ documents: z.array(CreateFileDocumentBodySchema).min(1).max(500) }).strict(),
+    req.body,
+    'body',
+  );
+
+  for (const document of documents) {
+    validateStoragePath(document.storage_path, tenantId, document.id);
+    const extension = document.storage_path.slice(document.storage_path.lastIndexOf('.')).toLowerCase();
+    if (allowedFileTypes[extension] !== document.mime_type) {
+      throw new HttpError(400, 'invalid_mime_type', 'A file extension and MIME type do not match.');
+    }
+  }
+  const categoryIds = documents.flatMap((document) => document.category_id ? [document.category_id] : []);
+  await assertCategoriesInTenant(auth.db, tenantId, categoryIds);
+
+  const result = unwrap(
+    await auth.db.rpc(DB.rpc.bulkCreateDocuments, {
+      p_tenant_id: tenantId,
+      p_documents: documents.map((document) => ({
+        ...document,
+        content: '',
+      })),
+    }),
+  );
   res.status(202).json({ accepted: Array.isArray(result) ? result.length : 0 });
 }
 
@@ -216,8 +326,11 @@ export function createV1Router({ bulkLimiter, searchDeps }: RouterDeps): Router 
   tenant.use(requireTenantMember);
   tenant.get('/categories', asyncHandler(listCategories));
   tenant.post('/categories', asyncHandler(createCategory));
+  tenant.get('/documents/:id/download', asyncHandler(downloadDocument));
   tenant.post('/documents', asyncHandler(createDocument));
+  tenant.post('/documents/upload', asyncHandler(createFileDocument));
   tenant.post('/documents/bulk', bulkLimiter, asyncHandler(bulkCreateDocuments));
+  tenant.post('/documents/bulk-upload', bulkLimiter, asyncHandler(bulkCreateFileDocuments));
   tenant.get('/search', asyncHandler((req, res) => searchDocuments(req, res, searchDeps)));
 
   router.use('/tenants/:tenantId', tenant);

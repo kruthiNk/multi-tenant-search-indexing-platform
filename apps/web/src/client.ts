@@ -16,11 +16,22 @@ export type Mode = 'keyword' | 'semantic' | 'hybrid';
 export type Membership = { role: 'owner' | 'admin' | 'editor' | 'viewer'; tenant: { id: string; name: string } };
 export type NewDocument = { title: string; content: string; category_id: string | null; metadata: Record<string, unknown> };
 export type SavedDocument = NewDocument & { id: string; updated_at: string };
+export type NewFileDocument = {
+  id: string;
+  title: string;
+  category_id: string | null;
+  metadata: Record<string, unknown>;
+  mime_type: string;
+  file_size_bytes: number;
+  storage_path: string;
+};
+export type UploadedDocument = { id: string; title: string; category_id: string | null; mime_type: string; file_size_bytes: number; created_at: string; updated_at: string };
 export type SearchHit = {
   documentId: string;
   title: string;
   version: number;
   categoryId: string | null;
+  hasFile: boolean;
   updatedAt: string;
   score: number;
 };
@@ -68,6 +79,28 @@ export const api = {
     request<{ data: SavedDocument }>(`/tenants/${encodeURIComponent(tenantId)}/documents`, document),
   addDocuments: (tenantId: string, documents: NewDocument[]) =>
     request<{ accepted: number }>(`/tenants/${encodeURIComponent(tenantId)}/documents/bulk`, { documents }),
+  addFileDocument: (tenantId: string, document: NewFileDocument) =>
+    request<{ data: UploadedDocument }>(`/tenants/${encodeURIComponent(tenantId)}/documents/upload`, document),
+  addFileDocuments: (tenantId: string, documents: NewFileDocument[]) =>
+    request<{ accepted: number }>(`/tenants/${encodeURIComponent(tenantId)}/documents/bulk-upload`, { documents }),
+  downloadUrl: async (tenantId: string, documentId: string) => {
+    const result = await request<{ url: string; expires_in: number }>(
+      `/tenants/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(documentId)}/download`,
+    );
+    return result.url;
+  },
+  uploadFile: async (path: string, file: File, mimeType: string) => {
+    const { error } = await supabase.storage.from('opusday-documents').upload(path, file, {
+      contentType: mimeType,
+      upsert: false,
+    });
+    if (error) throw error;
+  },
+  removeFiles: async (paths: string[]) => {
+    if (paths.length === 0) return;
+    const { error } = await supabase.storage.from('opusday-documents').remove(paths);
+    if (error) throw error;
+  },
   search: (p: { tenantId: string; q: string; mode: Mode; categoryId?: string; limit: number }, signal: AbortSignal) => {
     const query = new URLSearchParams({ q: p.q, mode: p.mode, limit: String(p.limit) });
     if (p.categoryId) query.set('category_id', p.categoryId);

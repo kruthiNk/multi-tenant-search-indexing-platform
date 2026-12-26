@@ -197,6 +197,30 @@ export const CreateDocumentBodySchema = z
   })
   .strict();
 
+export const CreateFileDocumentBodySchema = z
+  .object({
+    id: z.string().uuid(),
+    title: z.string().trim().min(1).max(500),
+    category_id: uuid.nullable().optional(),
+    metadata: z
+      .record(z.string(), z.unknown())
+      .refine((m) => JSON.stringify(m).length <= 16_384, 'metadata must be at most 16 KB when serialised')
+      .default({}),
+    mime_type: z.enum([
+      'text/plain',
+      'text/csv',
+      'application/pdf',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'image/png',
+      'image/jpeg',
+    ]),
+    file_size_bytes: z.number().int().positive().max(25 * 1024 * 1024),
+    storage_path: z.string().min(1).max(1024),
+  })
+  .strict();
+
 export const BulkCreateDocumentsBodySchema = z
   .object({
     documents: z.array(CreateDocumentBodySchema).min(1).max(config.bulkMaxDocuments),
