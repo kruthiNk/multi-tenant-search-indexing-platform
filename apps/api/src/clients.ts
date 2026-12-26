@@ -44,7 +44,7 @@ export function createUserClient(accessToken: string): SupabaseClient {
 export const redis = new Redis(config.redisUrl, {
   // Fail fast instead of letting requests hang behind a dead Redis; rate-limit
   // behaviour on failure is governed by RATE_LIMIT_FAIL_OPEN.
-  enableOfflineQueue: false,
+  enableOfflineQueue: true,
   maxRetriesPerRequest: 1,
   commandTimeout: 1_000,
   connectTimeout: 5_000,

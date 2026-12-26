@@ -32,6 +32,24 @@ export async function ensureIndex({ es, embedder, index }: Deps): Promise<void> 
     try {
       await es.indices.create({
         index,
+        settings: {
+          analysis: {
+            char_filter: {
+              delimiter_to_space: {
+                type: 'mapping',
+                mappings: ['_ =>  ', '- =>  ', '. =>  '],
+              },
+            },
+            analyzer: {
+              filename_text: {
+                type: 'custom',
+                char_filter: ['delimiter_to_space'],
+                tokenizer: 'standard',
+                filter: ['lowercase'],
+              },
+            },
+          },
+        },
         mappings: {
           dynamic: 'strict',
           _routing: { required: true },
@@ -40,8 +58,17 @@ export async function ensureIndex({ es, embedder, index }: Deps): Promise<void> 
             document_id: { type: 'keyword' },
             version: { type: 'long' },
             deleted: { type: 'boolean' },
-            title: { type: 'text' },
-            content: { type: 'text' },
+            title: {
+              type: 'text',
+              analyzer: 'filename_text',
+              fields: {
+                exact: { type: 'keyword', ignore_above: 256 },
+              },
+            },
+            content: {
+              type: 'text',
+              analyzer: 'filename_text',
+            },
             category_id: { type: 'keyword' },
             updated_at: { type: 'date' },
             embedding_model: { type: 'keyword' },
@@ -257,7 +284,25 @@ export async function search(deps: Deps, tenantId: string, request: SearchReques
   const lists: Array<Promise<Source[]>> = [];
   if (mode !== 'vector') {
     lists.push(run({
-      query: { bool: { filter, must: [{ multi_match: { query, fields: ['title^3', 'content'] } }] } },
+      query: {
+        bool: {
+          filter,
+          must: [
+            {
+              multi_match: {
+                query,
+                fields: ['title.exact^6', 'title^4', 'content^1'],
+                type: 'best_fields',
+                fuzziness: 'AUTO',
+              },
+            },
+          ],
+          should: [
+            { match_phrase: { title: { query, boost: 4 } } },
+            { match_phrase: { content: { query, boost: 2 } } },
+          ],
+        },
+      },
     }));
   }
   if (vector) {
