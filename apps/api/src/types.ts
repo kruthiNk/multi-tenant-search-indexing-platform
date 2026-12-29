@@ -190,6 +190,9 @@ export const CreateDocumentBodySchema = z
     title: z.string().trim().min(1).max(500),
     content: z.string().max(200_000),
     category_id: uuid.nullable().optional(),
+    storage_path: z.string().max(500).nullable().optional(),
+    mime_type: z.string().max(200).nullable().optional(),
+    file_size: z.number().int().nonnegative().nullable().optional(),
     metadata: z
       .record(z.string(), z.unknown())
       .refine((m) => JSON.stringify(m).length <= 16_384, 'metadata must be at most 16 KB when serialised')

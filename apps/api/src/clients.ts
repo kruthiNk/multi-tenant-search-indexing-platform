@@ -25,6 +25,7 @@ export const authClient: SupabaseClient = createClient(config.supabase.url, conf
   auth: authOptions,
 });
 
+
 /**
  * Creates a client that acts as the caller. Build one per request, never share
  * it across requests. The anon key identifies the project; the Authorization
